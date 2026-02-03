@@ -14,6 +14,7 @@
 #include <fstream>
 #include <algorithm>
 #include <filesystem> 
+#include <cstdint>
 
 namespace fs = std::filesystem;
 #pragma comment(lib, "comctl32.lib")
@@ -32,10 +33,25 @@ HBRUSH hbrWidget = CreateSolidBrush(CLR_WIDGET);
 HBRUSH hbrSelect = CreateSolidBrush(CLR_SELECT);
 HFONT hFontMain;
 
-struct WemEntry { uint32_t id, offset, length; bool modified = false; };
-struct SbpFile { std::wstring path, name; std::vector<unsigned char> data; std::vector<WemEntry> entries; uint32_t audioBaseOffset; bool dirty = false; };
+struct WemEntry {
+    uint32_t id;
+    uint32_t offset;
+    uint32_t length;
+    uint32_t originalLength;
+    uint32_t didxEntryOffset;
+    bool modified = false;
+};
 
-HWND g_hWnd, g_hTreeView, g_hBtnReplace, g_hBtnExtract, g_hSearchEdit, g_hBtnBatch, g_hInfoLabel, g_hBtnClear, g_hBtnFile, g_hStatus, g_hSearchLabel;
+struct SbpFile {
+    std::wstring path;
+    std::wstring name;
+    std::vector<unsigned char> data;
+    std::vector<WemEntry> entries;
+    uint32_t audioBaseOffset;
+    bool dirty = false;
+};
+
+HWND g_hWnd, g_hTreeView, g_hBtnReplace, g_hBtnReplaceSel, g_hBtnExtract, g_hSearchEdit, g_hBtnBatch, g_hInfoLabel, g_hBtnClear, g_hBtnFile, g_hStatus, g_hSearchLabel;
 std::vector<SbpFile*> g_LoadedFiles;
 SbpFile* g_SelectedSBP = nullptr;
 WemEntry* g_SelectedWem = nullptr;
@@ -46,7 +62,9 @@ void SetStatus(std::wstring msg) { SetWindowTextW(g_hStatus, (L"  " + msg).c_str
 
 void UpdateButtonStates() {
     bool hasFiles = !g_LoadedFiles.empty();
-    EnableWindow(g_hBtnBatch, hasFiles); EnableWindow(g_hBtnClear, hasFiles);
+    EnableWindow(g_hBtnBatch, hasFiles);
+    EnableWindow(g_hBtnClear, hasFiles);
+    EnableWindow(g_hBtnReplaceSel, hasFiles);
     EnableWindow(g_hBtnReplace, g_SelectedWem != nullptr);
     EnableWindow(g_hBtnExtract, g_SelectedSBP != nullptr);
     InvalidateRect(g_hWnd, NULL, TRUE);
@@ -62,14 +80,34 @@ std::wstring PickFolder() {
     return outPath;
 }
 
+void InjectWemData(SbpFile* sbp, WemEntry* wem, const std::vector<unsigned char>& n) {
+    size_t p = sbp->audioBaseOffset + wem->offset;
+
+    if (n.size() > wem->originalLength) {
+        std::copy(n.begin(), n.begin() + wem->originalLength, sbp->data.begin() + p);
+        wem->length = wem->originalLength;
+    }
+    else {
+        std::copy(n.begin(), n.end(), sbp->data.begin() + p);
+        std::fill(sbp->data.begin() + p + n.size(), sbp->data.begin() + p + wem->originalLength, 0);
+        wem->length = (uint32_t)n.size();
+    }
+
+    // Update length of DIDX inside SBP buffer
+    *(uint32_t*)&sbp->data[wem->didxEntryOffset + 8] = wem->length;
+
+    wem->modified = true;
+    sbp->dirty = true;
+}
+
 void InjectWem(SbpFile* sbp, WemEntry* wem, std::wstring path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return;
-    size_t s = f.tellg(); std::vector<unsigned char> n(s); f.seekg(0); f.read((char*)n.data(), s);
-    size_t p = sbp->audioBaseOffset + wem->offset;
-    if (n.size() > wem->length) std::copy(n.begin(), n.begin() + wem->length, sbp->data.begin() + p);
-    else { std::copy(n.begin(), n.end(), sbp->data.begin() + p); std::fill(sbp->data.begin() + p + n.size(), sbp->data.begin() + p + wem->length, 0); }
-    wem->modified = true; sbp->dirty = true;
+    size_t s = f.tellg();
+    std::vector<unsigned char> n(s);
+    f.seekg(0);
+    f.read((char*)n.data(), s);
+    InjectWemData(sbp, wem, n);
 }
 
 void ParseSBP(SbpFile* sbp) {
@@ -82,28 +120,55 @@ void ParseSBP(SbpFile* sbp) {
     uint32_t len = *(uint32_t*)&d[std::distance(d.begin(), didx) + 4];
     int cnt = len / 12; size_t curr = std::distance(d.begin(), didx) + 8;
     for (int i = 0; i < cnt; i++) {
-        WemEntry e; e.id = *(uint32_t*)&d[curr]; e.offset = *(uint32_t*)&d[curr + 4]; e.length = *(uint32_t*)&d[curr + 8];
+        WemEntry e;
+        e.id = *(uint32_t*)&d[curr];
+        e.offset = *(uint32_t*)&d[curr + 4];
+        e.length = *(uint32_t*)&d[curr + 8];
+        e.originalLength = e.length;
+        e.didxEntryOffset = (uint32_t)curr;
         sbp->entries.push_back(e); curr += 12;
     }
 }
 
+
 void RefreshTreeView(std::wstring filter = L"") {
+    // Remember currently expanded items
+    std::vector<std::wstring> expandedItems;
+    HTREEITEM hC = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+    while (hC) {
+        if (SendMessageW(g_hTreeView, TVM_GETITEMSTATE, (WPARAM)hC, TVIS_EXPANDED) & TVIS_EXPANDED) {
+            wchar_t text[256];
+            TVITEMW tvi = { 0 }; tvi.hItem = hC; tvi.mask = TVIF_TEXT; tvi.pszText = text; tvi.cchTextMax = 256;
+            SendMessageW(g_hTreeView, TVM_GETITEMW, 0, (LPARAM)&tvi);
+            expandedItems.push_back(text);
+        }
+        hC = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)hC);
+    }
+
     SendMessageW(g_hTreeView, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
     std::wstring fL = filter; std::transform(fL.begin(), fL.end(), fL.begin(), ::towlower);
+
     for (auto& sbp : g_LoadedFiles) {
         std::wstring sLow = sbp->name; std::transform(sLow.begin(), sLow.end(), sLow.begin(), ::towlower);
         bool sMatch = fL.empty() || sLow.find(fL) != std::wstring::npos;
         std::vector<WemEntry*> matches;
         for (auto& w : sbp->entries) { if (fL.empty() || sMatch || std::to_wstring(w.id).find(fL) != std::wstring::npos) matches.push_back(&w); }
+
         if (!matches.empty()) {
             TVINSERTSTRUCTW tvis = { 0 }; tvis.item.mask = TVIF_TEXT | TVIF_PARAM; tvis.item.pszText = (LPWSTR)sbp->name.c_str(); tvis.item.lParam = (LPARAM)sbp;
             HTREEITEM hRoot = (HTREEITEM)SendMessageW(g_hTreeView, TVM_INSERTITEMW, 0, (LPARAM)&tvis);
+
             for (auto m : matches) {
                 std::wstring n = std::to_wstring(m->id) + (m->modified ? L" [MODDED]" : L".wem");
                 TVINSERTSTRUCTW tc = { 0 }; tc.hParent = hRoot; tc.item.mask = TVIF_TEXT | TVIF_PARAM; tc.item.pszText = (LPWSTR)n.c_str(); tc.item.lParam = (LPARAM)m;
                 SendMessageW(g_hTreeView, TVM_INSERTITEMW, 0, (LPARAM)&tc);
             }
-            if (!fL.empty()) SendMessageW(g_hTreeView, TVM_EXPAND, TVE_EXPAND, (LPARAM)hRoot);
+
+            // 2. Restore expanded state or expand if searching
+            bool wasExpanded = std::find(expandedItems.begin(), expandedItems.end(), sbp->name) != expandedItems.end();
+            if (!fL.empty() || wasExpanded) {
+                SendMessageW(g_hTreeView, TVM_EXPAND, TVE_EXPAND, (LPARAM)hRoot);
+            }
         }
     }
     UpdateButtonStates();
@@ -120,16 +185,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g_hSearchLabel = CreateWindowW(L"STATIC", L"Search:", WS_VISIBLE | WS_CHILD, 85, 13, 60, 20, hWnd, NULL, NULL, NULL);
         g_hSearchEdit = CreateWindowExW(0, L"EDIT", L"", WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 150, 10, 160, 28, hWnd, (HMENU)200, NULL, NULL);
 
-        g_hTreeView = CreateWindowExW(0, WC_TREEVIEW, L"", WS_VISIBLE | WS_CHILD | WS_BORDER | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_FULLROWSELECT, 10, 45, 300, 420, hWnd, (HMENU)100, NULL, NULL);
+        g_hTreeView = CreateWindowExW(0, WC_TREEVIEW, L"", WS_VISIBLE | WS_CHILD | WS_BORDER | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_FULLROWSELECT | TVS_CHECKBOXES, 10, 45, 300, 420, hWnd, (HMENU)100, NULL, NULL);
         SendMessageW(g_hTreeView, TVM_SETBKCOLOR, 0, (LPARAM)CLR_BG); SendMessageW(g_hTreeView, TVM_SETTEXTCOLOR, 0, (LPARAM)CLR_TEXT);
         SetWindowTheme(g_hTreeView, L"Explorer", NULL);
 
-        g_hBtnReplace = CreateWindowW(L"BUTTON", L"Replace Single WEM", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 45, 140, 35, hWnd, (HMENU)101, NULL, NULL);
-        g_hBtnBatch = CreateWindowW(L"BUTTON", L"Batch Replace WEMs", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 85, 140, 35, hWnd, (HMENU)104, NULL, NULL);
-        g_hBtnExtract = CreateWindowW(L"BUTTON", L"Extract All", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 125, 140, 35, hWnd, (HMENU)102, NULL, NULL);
-        g_hBtnClear = CreateWindowW(L"BUTTON", L"Clear All", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 165, 140, 35, hWnd, (HMENU)106, NULL, NULL);
+        g_hBtnReplace = CreateWindowW(L"BUTTON", L"Replace Single", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 45, 140, 35, hWnd, (HMENU)101, NULL, NULL);
+        g_hBtnReplaceSel = CreateWindowW(L"BUTTON", L"Replace Checked", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 85, 140, 35, hWnd, (HMENU)105, NULL, NULL);
+        g_hBtnBatch = CreateWindowW(L"BUTTON", L"Batch Folder", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 125, 140, 35, hWnd, (HMENU)104, NULL, NULL);
+        g_hBtnExtract = CreateWindowW(L"BUTTON", L"Extract All", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 165, 140, 35, hWnd, (HMENU)102, NULL, NULL);
+        g_hBtnClear = CreateWindowW(L"BUTTON", L"Clear All", WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, 320, 205, 140, 35, hWnd, (HMENU)106, NULL, NULL);
 
-        g_hInfoLabel = CreateWindowW(L"STATIC", L"", WS_VISIBLE | WS_CHILD, 325, 215, 150, 150, hWnd, NULL, NULL, NULL);
+        g_hInfoLabel = CreateWindowW(L"STATIC", L"", WS_VISIBLE | WS_CHILD, 325, 250, 150, 150, hWnd, NULL, NULL, NULL);
         g_hStatus = CreateWindowW(L"STATIC", L"  Ready", WS_VISIBLE | WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, hWnd, NULL, NULL, NULL);
 
         g_hFilePopup = CreatePopupMenu();
@@ -164,18 +230,52 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLOREDIT: { SetTextColor((HDC)wParam, CLR_TEXT); SetBkColor((HDC)wParam, CLR_WIDGET); return (INT_PTR)hbrWidget; }
     case WM_COMMAND: {
         if (LOWORD(wParam) == 1000) { RECT r; GetWindowRect(g_hBtnFile, &r); TrackPopupMenu(g_hFilePopup, TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, hWnd, NULL); }
-        if (LOWORD(wParam) == 1) { // Open
+        if (LOWORD(wParam) == 1) { 
             wchar_t sz[16384] = { 0 }; OPENFILENAMEW ofn = { sizeof(ofn), hWnd }; ofn.lpstrFile = sz; ofn.nMaxFile = 16384; ofn.lpstrFilter = L"SBP Files\0*.sbp;*.bnk\0"; ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER;
             if (GetOpenFileNameW(&ofn)) { wchar_t* p = sz; std::wstring dir = p; p += dir.length() + 1; if (*p == 0) { std::ifstream f(dir, std::ios::binary | std::ios::ate); if (f.is_open()) { size_t s = f.tellg(); SbpFile* sbp = new SbpFile(); sbp->path = dir; sbp->name = dir.substr(dir.find_last_of(L"\\/") + 1); sbp->data.resize(s); f.seekg(0); f.read((char*)sbp->data.data(), s); ParseSBP(sbp); g_LoadedFiles.push_back(sbp); } } else while (*p != 0) { std::wstring fn = p; std::wstring fp = dir + L"\\" + fn; std::ifstream f(fp, std::ios::binary | std::ios::ate); if (f.is_open()) { size_t s = f.tellg(); SbpFile* sbp = new SbpFile(); sbp->path = fp; sbp->name = fn; sbp->data.resize(s); f.seekg(0); f.read((char*)sbp->data.data(), s); ParseSBP(sbp); g_LoadedFiles.push_back(sbp); } p += fn.length() + 1; } RefreshTreeView(); SetStatus(L"Files Loaded."); }
         }
         if (LOWORD(wParam) == 106) { for (auto f : g_LoadedFiles) delete f; g_LoadedFiles.clear(); g_SelectedSBP = nullptr; g_SelectedWem = nullptr; SetWindowTextW(g_hInfoLabel, L""); RefreshTreeView(); SetStatus(L"Ready."); }
+
+        if (LOWORD(wParam) == 101) {
+            wchar_t sz[MAX_PATH]; OPENFILENAMEW ofn = { sizeof(ofn), hWnd }; ofn.lpstrFile = sz; ofn.nMaxFile = MAX_PATH; ofn.lpstrFilter = L"WEM\0*.wem\0";
+            if (GetOpenFileNameW(&ofn)) { InjectWem(g_SelectedSBP, g_SelectedWem, sz); RefreshTreeView(); SetStatus(L"WEM Injected."); }
+        }
+
+        if (LOWORD(wParam) == 105) { // Replace Checked
+            wchar_t sz[MAX_PATH]; OPENFILENAMEW ofn = { sizeof(ofn), hWnd }; ofn.lpstrFile = sz; ofn.nMaxFile = MAX_PATH; ofn.lpstrFilter = L"WEM\0*.wem\0";
+            if (GetOpenFileNameW(&ofn)) {
+                std::ifstream f(sz, std::ios::binary | std::ios::ate);
+                if (f.is_open()) {
+                    size_t s = f.tellg(); std::vector<unsigned char> data(s); f.seekg(0); f.read((char*)data.data(), s);
+                    int count = 0;
+                    HTREEITEM hRoot = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+                    while (hRoot) {
+                        HTREEITEM hChild = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)hRoot);
+                        while (hChild) {
+                            if (TreeView_GetCheckState(g_hTreeView, hChild)) {
+                                TVITEMW tvi = { 0 }; tvi.hItem = hChild; tvi.mask = TVIF_PARAM;
+                                SendMessageW(g_hTreeView, TVM_GETITEMW, 0, (LPARAM)&tvi);
+                                TVITEMW tviP = { 0 }; tviP.hItem = hRoot; tviP.mask = TVIF_PARAM;
+                                SendMessageW(g_hTreeView, TVM_GETITEMW, 0, (LPARAM)&tviP);
+                                if (tvi.lParam && tviP.lParam) { InjectWemData((SbpFile*)tviP.lParam, (WemEntry*)tvi.lParam, data); count++; }
+                            }
+                            hChild = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)hChild);
+                        }
+                        hRoot = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)hRoot);
+                    }
+                    wchar_t t[256]; GetWindowTextW(g_hSearchEdit, t, 256); RefreshTreeView(t);
+                    SetStatus(L"Replaced " + std::to_wstring(count) + L" files.");
+                }
+            }
+        }
+
         if (LOWORD(wParam) == 104) {
             std::wstring folder = PickFolder(); if (folder == L"") break;
             int count = 0; SetStatus(L"Batching...");
             for (const auto& ent : fs::directory_iterator(folder)) { if (ent.path().extension() == ".wem") { try { uint32_t id = std::stoul(ent.path().stem().string()); for (auto sbp : g_LoadedFiles) { for (auto& w : sbp->entries) { if (w.id == id) { InjectWem(sbp, &w, ent.path().wstring()); count++; } } } } catch (...) {} } }
             RefreshTreeView(); SetStatus(L"Batch Processed: " + std::to_wstring(count));
         }
-        if (LOWORD(wParam) == 101) { wchar_t sz[MAX_PATH]; OPENFILENAMEW ofn = { sizeof(ofn), hWnd }; ofn.lpstrFile = sz; ofn.nMaxFile = MAX_PATH; ofn.lpstrFilter = L"WEM\0*.wem\0"; if (GetOpenFileNameW(&ofn)) { InjectWem(g_SelectedSBP, g_SelectedWem, sz); RefreshTreeView(); SetStatus(L"WEM Injected."); } }
+
         if (LOWORD(wParam) == 102) {
             std::wstring r = PickFolder(); if (r == L"") break; std::wstring d = r + L"\\" + g_SelectedSBP->name + L"_extracted"; CreateDirectoryW(d.c_str(), NULL);
             for (auto& w : g_SelectedSBP->entries) { std::ofstream o(d + L"\\" + std::to_wstring(w.id) + L".wem", std::ios::binary); o.write((char*)&g_SelectedSBP->data[g_SelectedSBP->audioBaseOffset + w.offset], w.length); }
@@ -201,6 +301,32 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_NOTIFY: {
         LPNMTREEVIEWW p = (LPNMTREEVIEWW)lParam;
+
+        
+        if (p->hdr.code == NM_CLICK) {
+            DWORD pos = GetMessagePos();
+            POINT pt = { LOWORD(pos), HIWORD(pos) };
+            ScreenToClient(g_hTreeView, &pt);
+            TVHITTESTINFO ht = { 0 };
+            ht.pt = pt;
+            TreeView_HitTest(g_hTreeView, &ht);
+            if (ht.flags & TVHT_ONITEMSTATEICON) {
+                BOOL current = TreeView_GetCheckState(g_hTreeView, ht.hItem);
+                BOOL nextState = !current;
+
+                
+                TreeView_SetCheckState(g_hTreeView, ht.hItem, nextState);
+
+                
+                HTREEITEM hChild = TreeView_GetChild(g_hTreeView, ht.hItem);
+                while (hChild) {
+                    TreeView_SetCheckState(g_hTreeView, hChild, nextState);
+                    hChild = TreeView_GetNextSibling(g_hTreeView, hChild);
+                }
+                return 1;
+            }
+        }
+
         if (p->hdr.code == TVN_SELCHANGEDW) {
             HTREEITEM hP = (HTREEITEM)SendMessageW(g_hTreeView, TVM_GETNEXTITEM, TVGN_PARENT, (LPARAM)p->itemNew.hItem);
             if (hP) {
@@ -216,9 +342,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int w = LOWORD(lParam), h = HIWORD(lParam);
         MoveWindow(g_hBtnFile, 10, 10, 65, 28, 1); MoveWindow(g_hSearchLabel, 85, 13, 60, 20, 1); MoveWindow(g_hSearchEdit, 150, 10, w - 170, 28, 1);
         MoveWindow(g_hTreeView, 10, 45, w - 180, h - 75, 1);
-        int bx = w - 160; MoveWindow(g_hBtnReplace, bx, 45, 150, 35, 1); MoveWindow(g_hBtnBatch, bx, 85, 150, 35, 1);
-        MoveWindow(g_hBtnExtract, bx, 125, 150, 35, 1); MoveWindow(g_hBtnClear, bx, 165, 150, 35, 1);
-        MoveWindow(g_hInfoLabel, bx + 5, 215, 150, 150, 1);
+        int bx = w - 160;
+
+        MoveWindow(g_hBtnReplace, bx, 45, 150, 35, 1);
+        MoveWindow(g_hBtnReplaceSel, bx, 85, 150, 35, 1);
+        MoveWindow(g_hBtnBatch, bx, 125, 150, 35, 1);
+        MoveWindow(g_hBtnExtract, bx, 165, 150, 35, 1);
+        MoveWindow(g_hBtnClear, bx, 205, 150, 35, 1);
+
+        MoveWindow(g_hInfoLabel, bx + 5, 250, 150, 150, 1);
         MoveWindow(g_hStatus, 0, h - 25, w, 25, 1); break;
     }
     case WM_ERASEBKGND: { RECT r; GetClientRect(hWnd, &r); FillRect((HDC)wParam, &r, hbrBkgnd); return 1; }
@@ -229,7 +361,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 int WINAPI WinMain(HINSTANCE hI, HINSTANCE, LPSTR, int nC) {
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); 
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     InitCommonControls();
 
     // --- LOAD ICON FROM FILE (logo.ico) ---
@@ -247,13 +379,13 @@ int WINAPI WinMain(HINSTANCE hI, HINSTANCE, LPSTR, int nC) {
 
     RegisterClassExW(&wc);
     g_hWnd = CreateWindowW(L"GGOWATool", L"Giorma's GOW Audio Tool", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 620, 560, 0, 0, hI, 0);
-    MSG m; 
-    while (GetMessageW(&m, 0, 0, 0)) { 
-        if (GetKeyState(VK_CONTROL) & 0x8000 && m.message == WM_KEYDOWN && m.wParam == 'F') 
-            SetFocus(g_hSearchEdit); 
-        TranslateMessage(&m); 
-        DispatchMessageW(&m); 
+    MSG m;
+    while (GetMessageW(&m, 0, 0, 0)) {
+        if (GetKeyState(VK_CONTROL) & 0x8000 && m.message == WM_KEYDOWN && m.wParam == 'F')
+            SetFocus(g_hSearchEdit);
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
     }
-    CoUninitialize(); 
+    CoUninitialize();
     return 0;
 }
